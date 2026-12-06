@@ -1,0 +1,4 @@
+Short first line.
+This third line is deliberately very long so that it must wrap across several visual rows when word wrap is enabled, and so that it requires horizontal scrolling when word wrap is disabled: the quick brown fox jumps over the lazy dog again and again and again until the line is far wider than any reasonable editor window.
+
+Fourth line after the long one.

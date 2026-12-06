@@ -1,0 +1,61 @@
+# Notepad
+
+A small, fast plain-text editor for Windows, written in Rust with egui/eframe.
+
+## Features
+
+- New / Open / Save / Save As, recent files, drag-and-drop, and opening a file
+  passed on the command line (`notepad.exe path\to\file.txt`)
+- Works with any text file extension; the extension is shown in the status bar
+  and used to suggest a default extension when saving
+- Preserves the original encoding (UTF-8, UTF-8 BOM, UTF-16 LE/BE, and legacy
+  encodings via charset detection) and line endings (CRLF / LF / CR) on save
+- Atomic saves (temporary file + rename)
+- Warnings for very large files (> 20 MB) and files that look binary
+- Undo/redo, find/replace (with match count and repeat via F3 / Shift+F3),
+  go-to-line, and select all
+- Word wrap, line-number gutter (when wrap is off), zoom, and light/dark/system
+  theme
+- Status bar with line/column, selection and character counts, file kind,
+  encoding, line endings, and wrap state
+- Remembers window size/position, theme, zoom, wrap preference, last folder, and
+  recent files in `%APPDATA%\Notepad\settings.json`
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+N` | New |
+| `Ctrl+O` | Open |
+| `Ctrl+S` | Save |
+| `Ctrl+Shift+S` | Save As |
+| `Ctrl+W` | Close |
+| `Ctrl+F` | Find |
+| `Ctrl+H` | Replace |
+| `F3` / `Shift+F3` | Find next / previous |
+| `Ctrl+G` | Go to line |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+A` | Select all |
+
+## Build and run
+
+```powershell
+cargo run --release -- samples\sample.rs
+```
+
+The release executable is `target\release\notepad.exe`. It uses the Windows GUI
+subsystem, so it starts without a console window. It is a single self-contained
+executable; no installer or runtime is required.
+
+## Tests
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+## Not in v0.1
+
+Syntax highlighting, tabs, printing, inline find highlighting, installer/file
+associations, autosave/backups, and session restore.

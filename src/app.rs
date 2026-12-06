@@ -1,0 +1,867 @@
+use std::ops::Range;
+use std::path::PathBuf;
+
+use eframe::egui;
+use egui::text::{CCursor, CCursorRange};
+use egui::{
+    Key, KeyboardShortcut, Modifiers, ThemePreference, ViewportCommand, text_edit::TextEditState,
+};
+
+use crate::document::Document;
+use crate::file_io::{self, LARGE_FILE_LIMIT};
+use crate::file_kind::FileKind;
+use crate::settings::{Settings, ThemeMode};
+use crate::ui;
+
+pub const APP_NAME: &str = "Notepad";
+/// Maximum number of search hits we keep track of.
+const FIND_LIMIT: usize = 100_000;
+
+pub fn editor_id() -> egui::Id {
+    egui::Id::unique("notepad_editor")
+}
+
+/// Something the user asked for, possibly deferred while we ask about unsaved changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    New,
+    OpenDialog,
+    OpenPath(PathBuf),
+    Save,
+    SaveAs,
+    Close,
+    About,
+}
+
+impl Action {
+    fn needs_unsaved_guard(&self) -> bool {
+        matches!(
+            self,
+            Self::New | Self::OpenDialog | Self::OpenPath(_) | Self::Close
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenWarning {
+    Binary,
+    Large(u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dialog {
+    None,
+    Unsaved,
+    ConfirmOpen {
+        path: PathBuf,
+        warning: OpenWarning,
+    },
+    Error {
+        title: String,
+        message: String,
+    },
+    GotoLine {
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
+    About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+#[derive(Default)]
+pub struct FindState {
+    pub open: bool,
+    pub replace_open: bool,
+    pub query: String,
+    pub replacement: String,
+    pub case_sensitive: bool,
+    pub matches: Vec<Range<usize>>,
+    pub dirty: bool,
+    pub last_match: Option<usize>,
+    pub focus_query: bool,
+}
+
+pub struct NotepadApp {
+    pub ctx: egui::Context,
+    pub doc: Document,
+    pub kind: FileKind,
+    pub settings: Settings,
+    pub wrap: bool,
+    pub zoom: f32,
+    pub find: FindState,
+    pub dialog: Dialog,
+    pub pending_action: Option<Action>,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub selection_chars: usize,
+    pub focus_editor: bool,
+    pub reveal_cursor: bool,
+    toast: Option<(String, f64)>,
+    last_title: String,
+}
+
+impl NotepadApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+        let settings = Settings::load();
+
+        // We implement editor zoom ourselves, so turn off egui's whole-UI zoom keys.
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
+
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            doc: Document::new(),
+            kind: FileKind::Plain,
+            wrap: settings.wrap,
+            zoom: settings.zoom.clamp(0.5, 3.0),
+            settings,
+            find: FindState::default(),
+            dialog: Dialog::None,
+            pending_action: None,
+            cursor_line: 1,
+            cursor_col: 1,
+            selection_chars: 0,
+            focus_editor: true,
+            reveal_cursor: false,
+            toast: None,
+            last_title: String::new(),
+        };
+
+        app.apply_theme();
+        if let Some(path) = initial_path {
+            app.request_action(Action::OpenPath(path));
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------
+    // Frame
+
+    fn handle_dropped_files(&mut self) {
+        if self.dialog != Dialog::None {
+            return;
+        }
+        let dropped: Vec<PathBuf> = self.ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if let Some(path) = dropped.into_iter().next() {
+            self.request_action(Action::OpenPath(path));
+        }
+    }
+
+    fn handle_close_request(&mut self) {
+        let close_requested = self.ctx.input(|i| i.viewport().close_requested());
+        if close_requested && self.doc.is_dirty() {
+            self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.dialog != Dialog::Unsaved {
+                self.pending_action = Some(Action::Close);
+                self.dialog = Dialog::Unsaved;
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self) {
+        if self.dialog != Dialog::None {
+            return;
+        }
+        let mut actions: Vec<Action> = Vec::new();
+        let mut find_mode: Option<bool> = None;
+        let mut find_step: Option<bool> = None;
+        let mut goto = false;
+        let mut zoom_step = 0.0f32;
+        let mut zoom_reset = false;
+
+        let shift_command = Modifiers {
+            shift: true,
+            ..Modifiers::COMMAND
+        };
+        let shift_only = Modifiers::SHIFT;
+
+        self.ctx.input_mut(|input| {
+            if input.consume_shortcut(&KeyboardShortcut::new(shift_command, Key::S)) {
+                actions.push(Action::SaveAs);
+            } else if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)) {
+                actions.push(Action::Save);
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N)) {
+                actions.push(Action::New);
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)) {
+                actions.push(Action::OpenDialog);
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::W)) {
+                actions.push(Action::Close);
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F)) {
+                find_mode = Some(false);
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::H)) {
+                find_mode = Some(true);
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::G)) {
+                goto = true;
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(shift_only, Key::F3)) {
+                find_step = Some(false);
+            } else if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::NONE, Key::F3)) {
+                find_step = Some(true);
+            }
+
+            let ctrl = Modifiers::COMMAND;
+            if input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Plus))
+                || input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Equals))
+            {
+                zoom_step += 1.0;
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Minus)) {
+                zoom_step -= 1.0;
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Num0)) {
+                zoom_reset = true;
+            }
+        });
+
+        for action in actions {
+            self.request_action(action);
+        }
+        if let Some(replace) = find_mode {
+            self.open_find(replace);
+        }
+        if let Some(forward) = find_step {
+            self.find_next(forward);
+        }
+        if goto {
+            self.dialog = Dialog::GotoLine {
+                input: String::new(),
+                error: None,
+                focus: true,
+            };
+        }
+        if zoom_step != 0.0 {
+            let factor = 1.1f32.powf(zoom_step);
+            self.set_zoom(self.zoom * factor);
+        }
+        if zoom_reset {
+            self.set_zoom(1.0);
+        }
+    }
+
+    fn handle_zoom_gesture(&mut self) {
+        let delta = self.ctx.input(|i| i.zoom_delta());
+        if (delta - 1.0).abs() > 0.001 {
+            self.set_zoom(self.zoom * delta);
+        }
+    }
+
+    fn update_title(&mut self) {
+        let title = format!("{} - {APP_NAME}", self.doc.title());
+        if title != self.last_title {
+            self.ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+
+    pub fn request_action(&mut self, action: Action) {
+        if action == Action::About {
+            self.dialog = Dialog::About;
+            return;
+        }
+        if self.doc.is_dirty() && action.needs_unsaved_guard() {
+            self.pending_action = Some(action);
+            self.dialog = Dialog::Unsaved;
+            return;
+        }
+        self.perform_action(action);
+    }
+
+    fn perform_action(&mut self, action: Action) {
+        match action {
+            Action::New => self.new_document(),
+            Action::OpenDialog => self.pick_open_file(),
+            Action::OpenPath(path) => self.begin_open(path),
+            Action::Save => {
+                self.save(false);
+            }
+            Action::SaveAs => {
+                self.save(true);
+            }
+            Action::Close => {
+                self.ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Action::About => {
+                self.dialog = Dialog::About;
+            }
+        }
+    }
+
+    fn new_document(&mut self) {
+        self.doc = Document::new();
+        self.kind = FileKind::Plain;
+        self.wrap = self.settings.wrap;
+        self.find = FindState::default();
+        self.cursor_line = 1;
+        self.cursor_col = 1;
+        self.selection_chars = 0;
+        self.reset_editor_state();
+        self.toast("New document".to_owned());
+    }
+
+    fn pick_open_file(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = &self.settings.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.begin_open(path);
+        }
+    }
+
+    fn pick_save_path(&self) -> Option<PathBuf> {
+        let suggested = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Untitled.{}", self.kind.default_extension()));
+
+        let mut dialog = rfd::FileDialog::new().set_file_name(suggested);
+        let dir = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .or_else(|| self.settings.last_dir.clone());
+        if let Some(dir) = dir {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let path = dialog.save_file()?;
+        Some(file_io::with_default_extension(
+            path,
+            self.kind.default_extension(),
+        ))
+    }
+
+    /// Saves the current document. Returns false if the user cancelled or the save failed.
+    pub fn save(&mut self, save_as: bool) -> bool {
+        let path = if !save_as {
+            match &self.doc.path {
+                Some(path) => path.clone(),
+                None => match self.pick_save_path() {
+                    Some(path) => path,
+                    None => return false,
+                },
+            }
+        } else {
+            match self.pick_save_path() {
+                Some(path) => path,
+                None => return false,
+            }
+        };
+
+        match file_io::save(&path, &self.doc.text, self.doc.encoding, self.doc.eol) {
+            Ok(outcome) => {
+                self.doc.path = Some(path.clone());
+                self.doc.mark_saved();
+                self.kind = FileKind::from_path(Some(&path));
+                self.settings.last_dir = path.parent().map(|p| p.to_path_buf());
+                self.settings.add_recent(path.clone());
+                self.persist_settings();
+
+                if outcome.lossy {
+                    self.toast(format!(
+                        "Saved, but some characters were replaced in {}",
+                        self.doc.encoding.label()
+                    ));
+                } else {
+                    self.toast(format!(
+                        "Saved {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ));
+                }
+                true
+            }
+            Err(error) => {
+                self.show_error("Save failed", error);
+                false
+            }
+        }
+    }
+
+    fn begin_open(&mut self, path: PathBuf) {
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.show_error(
+                    "Could not open file",
+                    format!("{}: {error}", path.display()),
+                );
+                return;
+            }
+        };
+
+        if metadata.is_dir() {
+            self.show_error(
+                "Could not open file",
+                format!("{} is a folder.", path.display()),
+            );
+            return;
+        }
+
+        if metadata.len() > LARGE_FILE_LIMIT {
+            self.dialog = Dialog::ConfirmOpen {
+                path,
+                warning: OpenWarning::Large(metadata.len()),
+            };
+            return;
+        }
+
+        match file_io::is_probably_binary(&path) {
+            Ok(true) => {
+                self.dialog = Dialog::ConfirmOpen {
+                    path,
+                    warning: OpenWarning::Binary,
+                };
+            }
+            Ok(false) => self.load_path(path),
+            Err(error) => self.show_error("Could not open file", error),
+        }
+    }
+
+    pub fn load_path(&mut self, path: PathBuf) {
+        match file_io::load(&path) {
+            Ok(loaded) => {
+                self.kind = FileKind::from_path(Some(&path));
+                self.wrap = self.kind.default_wrap();
+                self.doc
+                    .set_loaded(path.clone(), loaded.text, loaded.encoding, loaded.eol);
+                self.settings.last_dir = path.parent().map(|p| p.to_path_buf());
+                self.settings.add_recent(path.clone());
+                self.persist_settings();
+
+                self.find = FindState::default();
+                self.cursor_line = 1;
+                self.cursor_col = 1;
+                self.selection_chars = 0;
+                self.dialog = Dialog::None;
+                self.reset_editor_state();
+                self.toast(format!(
+                    "Opened {} ({})",
+                    self.doc.file_name(),
+                    self.doc.encoding.label()
+                ));
+            }
+            Err(error) => self.show_error("Could not open file", error),
+        }
+    }
+
+    pub fn show_error(&mut self, title: impl Into<String>, message: impl Into<String>) {
+        self.dialog = Dialog::Error {
+            title: title.into(),
+            message: message.into(),
+        };
+    }
+
+    pub fn resolve_unsaved(&mut self, choice: UnsavedChoice) -> bool {
+        match choice {
+            UnsavedChoice::Cancel => {
+                self.pending_action = None;
+                true
+            }
+            UnsavedChoice::Discard => {
+                self.doc.discard_changes();
+                self.run_pending_action();
+                true
+            }
+            UnsavedChoice::Save => {
+                if self.save(false) {
+                    self.run_pending_action();
+                    true
+                } else {
+                    // If saving failed we have already replaced this dialog with an error.
+                    matches!(self.dialog, Dialog::Error { .. })
+                }
+            }
+        }
+    }
+
+    fn run_pending_action(&mut self) {
+        if let Some(action) = self.pending_action.take() {
+            self.perform_action(action);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Editor helpers
+
+    pub fn reset_editor_state(&mut self) {
+        let id = editor_id();
+        let mut state = TextEditState::load(&self.ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(0usize))));
+        state.clear_undoer();
+        state.store(&self.ctx, id);
+        self.focus_editor = true;
+    }
+
+    pub fn select_range(&mut self, start: usize, end: usize) {
+        let id = editor_id();
+        let mut state = TextEditState::load(&self.ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(start),
+            CCursor::new(end),
+        )));
+        state.store(&self.ctx, id);
+        self.ctx.memory_mut(|memory| memory.request_focus(id));
+        self.focus_editor = false;
+        self.reveal_cursor = true;
+        self.ctx.request_repaint();
+    }
+
+    pub fn editor_selection(&self) -> Option<Range<usize>> {
+        let state = TextEditState::load(&self.ctx, editor_id())?;
+        let range = state.cursor.char_range()?;
+        let sorted = range.as_sorted_char_range();
+        Some(sorted.start.0.min(self.doc.char_count())..sorted.end.0.min(self.doc.char_count()))
+    }
+
+    pub fn note_cursor(&mut self, char_index: usize, selection: usize) {
+        let (line, col) = self.doc.line_col(char_index);
+        self.cursor_line = line;
+        self.cursor_col = col;
+        self.selection_chars = selection;
+    }
+
+    pub fn on_text_changed(&mut self) {
+        self.doc.refresh_metrics();
+        self.find.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Find & replace
+
+    pub fn open_find(&mut self, replace: bool) {
+        self.find.open = true;
+        self.find.replace_open = replace;
+        self.find.focus_query = true;
+        self.find.dirty = true;
+
+        if let Some(selection) = self.editor_selection() {
+            let text = self.doc.char_slice(selection);
+            if !text.is_empty() && !text.contains('\n') && text.chars().count() <= 200 {
+                self.find.query = text;
+                self.find.last_match = None;
+                self.find.dirty = true;
+            }
+        }
+    }
+
+    pub fn close_find(&mut self) {
+        self.find.open = false;
+        self.focus_editor = true;
+    }
+
+    pub fn refresh_find_matches(&mut self) {
+        if !self.find.dirty {
+            return;
+        }
+        self.find.matches = find_all(
+            &self.doc.text,
+            &self.find.query,
+            self.find.case_sensitive,
+            FIND_LIMIT,
+        );
+        self.find.dirty = false;
+        if let Some(index) = self.find.last_match
+            && index >= self.find.matches.len()
+        {
+            self.find.last_match = None;
+        }
+    }
+
+    pub fn find_next(&mut self, forward: bool) {
+        if self.find.query.is_empty() {
+            self.open_find(false);
+            return;
+        }
+        self.refresh_find_matches();
+
+        let count = self.find.matches.len();
+        if count == 0 {
+            self.toast("No matches".to_owned());
+            self.find.last_match = None;
+            return;
+        }
+
+        let selection = self.editor_selection();
+        let cursor = selection
+            .as_ref()
+            .map(|r| if forward { r.end } else { r.start })
+            .unwrap_or(0);
+
+        let selection_is_last = self
+            .find
+            .last_match
+            .and_then(|index| self.find.matches.get(index))
+            .is_some_and(|m| selection.as_ref() == Some(m));
+
+        if !selection_is_last {
+            self.find.last_match = None;
+        }
+
+        let index = if forward {
+            self.find.last_match.map_or_else(
+                || {
+                    self.find
+                        .matches
+                        .iter()
+                        .position(|m| m.start >= cursor)
+                        .unwrap_or(0)
+                },
+                |index| (index + 1) % count,
+            )
+        } else {
+            self.find.last_match.map_or_else(
+                || {
+                    self.find
+                        .matches
+                        .iter()
+                        .rposition(|m| m.end <= cursor)
+                        .unwrap_or(count - 1)
+                },
+                |index| (index + count - 1) % count,
+            )
+        };
+
+        let matched = self.find.matches[index].clone();
+        self.find.last_match = Some(index);
+        self.select_range(matched.start, matched.end);
+    }
+
+    pub fn replace_current(&mut self) {
+        self.refresh_find_matches();
+        let Some(selection) = self.editor_selection() else {
+            self.find_next(true);
+            return;
+        };
+        let Some(index) = self
+            .find
+            .matches
+            .iter()
+            .position(|matched| matched == &selection)
+        else {
+            self.find_next(true);
+            return;
+        };
+
+        let matched = self.find.matches[index].clone();
+        let replacement = self.find.replacement.clone();
+        self.doc
+            .replace_ranges(std::slice::from_ref(&matched), &replacement);
+        self.find.dirty = true;
+        self.find.last_match = None;
+
+        let end = matched.start + replacement.chars().count();
+        self.select_range(end, end);
+    }
+
+    pub fn replace_all(&mut self) {
+        self.refresh_find_matches();
+        let matches = self.find.matches.clone();
+        if matches.is_empty() {
+            self.toast("No matches".to_owned());
+            return;
+        }
+        let replacement = self.find.replacement.clone();
+        let count = self.doc.replace_ranges(&matches, &replacement);
+        self.find.dirty = true;
+        self.find.last_match = None;
+        self.ctx.request_repaint();
+        self.toast(format!(
+            "Replaced {count} occurrence{}",
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Misc
+
+    pub fn goto_line(&mut self, line: usize) -> bool {
+        match self.doc.line_start_char(line) {
+            Some(start) => {
+                self.select_range(start, start);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.5, 3.0);
+    }
+
+    pub fn apply_theme(&self) {
+        let preference = match self.settings.theme {
+            ThemeMode::System => ThemePreference::System,
+            ThemeMode::Dark => ThemePreference::Dark,
+            ThemeMode::Light => ThemePreference::Light,
+        };
+        self.ctx.set_theme(preference);
+    }
+
+    pub fn persist_settings(&mut self) {
+        self.capture_window();
+        self.settings.wrap = self.wrap;
+        self.settings.zoom = self.zoom;
+        let _ = self.settings.save();
+    }
+
+    fn capture_window(&mut self) {
+        let info = self.ctx.input(|i| i.viewport().clone());
+        let maximized = info.maximized.unwrap_or(false);
+        self.settings.window.maximized = maximized;
+
+        if !maximized {
+            if let Some(inner) = info.inner_rect {
+                let size = inner.size();
+                if size.x > 200.0 && size.y > 200.0 {
+                    self.settings.window.width = size.x;
+                    self.settings.window.height = size.y;
+                }
+            }
+            if let Some(outer) = info.outer_rect {
+                self.settings.window.x = outer.min.x;
+                self.settings.window.y = outer.min.y;
+                self.settings.window.has_position = true;
+            }
+        }
+    }
+
+    pub fn toast(&mut self, message: String) {
+        let now = self.ctx.input(|i| i.time);
+        self.toast = Some((message, now + 4.0));
+    }
+
+    pub fn current_toast(&self) -> Option<&str> {
+        let now = self.ctx.input(|i| i.time);
+        self.toast
+            .as_ref()
+            .filter(|(_, until)| *until > now)
+            .map(|(message, _)| message.as_str())
+    }
+}
+
+impl eframe::App for NotepadApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.apply_theme();
+        self.handle_dropped_files();
+        self.handle_close_request();
+        self.handle_shortcuts();
+        self.handle_zoom_gesture();
+        self.update_title();
+
+        ui::menu::show(self, ui);
+        ui::find_bar::show(self, ui);
+        ui::status_bar::show(self, ui);
+        ui::editor::show(self, ui);
+        ui::dialogs::show(self, ui);
+
+        let _ = &ui;
+    }
+}
+
+impl Drop for NotepadApp {
+    fn drop(&mut self) {
+        self.capture_window();
+        self.settings.zoom = self.zoom;
+        self.settings.wrap = self.wrap;
+        let _ = self.settings.save();
+    }
+}
+
+fn fold_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Finds all (non-overlapping) matches of `query` in `text`, returning character ranges.
+fn find_all(text: &str, query: &str, case_sensitive: bool, limit: usize) -> Vec<Range<usize>> {
+    let mut matches = Vec::new();
+    if query.is_empty() {
+        return matches;
+    }
+
+    let hay: Vec<char> = if case_sensitive {
+        text.chars().collect()
+    } else {
+        text.chars().map(fold_char).collect()
+    };
+    let needle: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.chars().map(fold_char).collect()
+    };
+
+    if needle.len() > hay.len() {
+        return matches;
+    }
+
+    let mut index = 0;
+    while index + needle.len() <= hay.len() {
+        if hay[index..index + needle.len()] == needle[..] {
+            matches.push(index..index + needle.len());
+            if matches.len() >= limit {
+                break;
+            }
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_case_insensitively() {
+        let hits = find_all("Hello hello HELLO", "hello", false, 100);
+        assert_eq!(hits, vec![0..5, 6..11, 12..17]);
+    }
+
+    #[test]
+    fn finds_case_sensitively() {
+        let hits = find_all("Hello hello HELLO", "hello", true, 100);
+        assert_eq!(hits, vec![6..11]);
+    }
+
+    #[test]
+    fn find_does_not_overlap() {
+        let hits = find_all("aaaa", "aa", true, 100);
+        assert_eq!(hits, vec![0..2, 2..4]);
+    }
+
+    #[test]
+    fn empty_query_finds_nothing() {
+        assert!(find_all("abc", "", false, 100).is_empty());
+    }
+}
