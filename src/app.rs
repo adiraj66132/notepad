@@ -114,6 +114,7 @@ impl NotepadApp {
         // We implement editor zoom ourselves, so turn off egui's whole-UI zoom keys.
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
+        ui::theme::apply(&cc.egui_ctx);
 
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),

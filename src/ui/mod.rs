@@ -3,3 +3,4 @@ pub mod editor;
 pub mod find_bar;
 pub mod menu;
 pub mod status_bar;
+pub mod theme;

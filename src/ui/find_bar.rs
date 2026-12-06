@@ -1,6 +1,7 @@
 use eframe::egui::{self, Key, Modifiers};
 
 use crate::app::NotepadApp;
+use crate::ui::theme;
 
 fn query_id() -> egui::Id {
     egui::Id::unique("find_query")
@@ -33,6 +34,7 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                     .id(query_id())
                     .desired_width(220.0)
                     .hint_text("Search")
+                    .frame(theme::text_edit_frame(ui, query_id()))
                     .return_key(None),
             );
             if response.changed() {
@@ -82,6 +84,7 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                         .id(replace_id())
                         .desired_width(220.0)
                         .hint_text("Replacement")
+                        .frame(theme::text_edit_frame(ui, replace_id()))
                         .return_key(None),
                 );
                 let _ = response;

@@ -2,6 +2,7 @@ use eframe::egui::{self, Key, Modifiers};
 use egui::Modal;
 
 use crate::app::{APP_NAME, Dialog, NotepadApp, OpenWarning, UnsavedChoice};
+use crate::ui::theme;
 
 pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
     if app.dialog == Dialog::None {
@@ -128,6 +129,10 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                         .id(egui::Id::unique("goto_input"))
                         .desired_width(120.0)
                         .hint_text("Line number")
+                        .frame(theme::text_edit_frame(
+                            ui,
+                            egui::Id::unique("goto_input"),
+                        ))
                         .return_key(None),
                 );
                 if *focus {
