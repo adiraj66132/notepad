@@ -21,10 +21,7 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
             let modal = Modal::new(egui::Id::unique("unsaved_dialog")).show(&ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.heading("Save changes?");
-                ui.label(format!(
-                    "{} has unsaved changes.",
-                    app.doc.file_name()
-                ));
+                ui.label(format!("{} has unsaved changes.", app.doc.file_name()));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
@@ -129,10 +126,7 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                         .id(egui::Id::unique("goto_input"))
                         .desired_width(120.0)
                         .hint_text("Line number")
-                        .frame(theme::text_edit_frame(
-                            ui,
-                            egui::Id::unique("goto_input"),
-                        ))
+                        .frame(theme::text_edit_frame(ui, egui::Id::unique("goto_input")))
                         .return_key(None),
                 );
                 if *focus {

@@ -4,8 +4,10 @@ mod app;
 mod document;
 mod file_io;
 mod file_kind;
+mod lsp;
 mod settings;
 mod ui;
+mod vim;
 
 use std::path::PathBuf;
 

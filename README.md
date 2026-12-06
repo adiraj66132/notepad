@@ -20,6 +20,15 @@ A small, fast plain-text editor for Windows, written in Rust with egui/eframe.
   theme
 - Status bar with line/column, selection and character counts, file kind,
   encoding, line endings, and wrap state
+- **Vim mode** (opt-in): toggle with `Alt+V`. Core modal editing — normal,
+  insert, visual and visual-line modes; `h j k l w b e 0 ^ $ gg G`, counts,
+  `i a I A o O`, `x X`, `dd dw d$ d0 dh dl dj dk`, `yy yw p P`, `u` and
+  `Ctrl+R`, visual `d y c x`, and a block cursor in command mode
+- **Language server (LSP) support**: when a server for the file type is
+  installed (`rust-analyzer`, `pyright-langserver`, `clangd`, `gopls`, ...) the
+  app connects to it automatically and shows squiggly diagnostics (errors and
+  warnings in the status bar), hover documentation, and completions
+  (`Ctrl+Space`)
 - Remembers window size/position, theme, zoom, wrap preference, last folder, and
   recent files in `%APPDATA%\Notepad\settings.json`
 
@@ -39,6 +48,27 @@ A small, fast plain-text editor for Windows, written in Rust with egui/eframe.
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+A` | Select all |
+| `Alt+V` | Toggle Vim mode |
+| `Ctrl+Space` | LSP completion |
+
+In Vim mode, `Alt+V` still toggles the mode off. `Esc` returns to normal mode;
+`Ctrl+Z` and `Ctrl+R` undo/redo. Common motions and operators: `h j k l`,
+`w b e`, `0 ^ $`, `gg G`, `i a I A o O`, `x`, `dd yy dw d$ d0`, `p P`, and
+visual mode via `v` / `V`.
+
+### LSP servers
+
+Notepad spawns the server via `PATH`; no server is bundled. Supported languages
+and their servers:
+
+| File type | Server |
+| --- | --- |
+| Rust (`.rs`) | `rust-analyzer` |
+| Python (`.py`) | `pyright-langserver` (fallback: `pylsp`) |
+| TypeScript / JavaScript | `typescript-language-server` |
+| C (`c`/`.h`) | `clangd` |
+| C++ (`.cpp`, `.hpp`, …) | `clangd` |
+| Go (`.go`) | `gopls` |
 
 ## Build and run
 
@@ -59,5 +89,5 @@ cargo clippy --all-targets -- -D warnings
 
 ## Not in v0.1
 
-Syntax highlighting, tabs, printing, inline find highlighting, installer/file
-associations, autosave/backups, and session restore.
+Syntax highlighting, tabbed documents, printing, installer/file associations,
+autosave/backups, and session restore.

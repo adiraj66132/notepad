@@ -160,13 +160,7 @@ impl Document {
         doc
     }
 
-    pub fn set_loaded(
-        &mut self,
-        path: PathBuf,
-        text: String,
-        encoding: EncodingSpec,
-        eol: Eol,
-    ) {
+    pub fn set_loaded(&mut self, path: PathBuf, text: String, encoding: EncodingSpec, eol: Eol) {
         self.path = Some(path);
         self.text = text;
         self.saved_text = self.text.clone();
@@ -239,6 +233,75 @@ impl Document {
             return None;
         }
         self.line_starts.get(line - 1).copied()
+    }
+
+    /// Character index of the newline that ends the given 1-based line
+    /// (or the end of the document for the last line).
+    pub fn line_end_char(&self, line: usize) -> Option<usize> {
+        self.line_start_char(line)?;
+        Some(
+            self.line_starts
+                .get(line)
+                .map_or(self.char_count, |&next| next.saturating_sub(1)),
+        )
+    }
+
+    /// Character range of the given 1-based line, excluding its newline.
+    pub fn line_char_range(&self, line: usize) -> Option<Range<usize>> {
+        Some(self.line_start_char(line)?..self.line_end_char(line)?)
+    }
+
+    /// First non-blank character on the given 1-based line.
+    pub fn first_non_blank_char(&self, line: usize) -> Option<usize> {
+        let range = self.line_char_range(line)?;
+        let mut index = range.start;
+        for c in self.char_slice(range).chars() {
+            if c != ' ' && c != '\t' {
+                return Some(index);
+            }
+            index += 1;
+        }
+        Some(index)
+    }
+
+    pub fn char_at(&self, char_index: usize) -> Option<char> {
+        self.text.chars().nth(char_index)
+    }
+
+    /// Converts an LSP position (0-based line and UTF-16 column) into a
+    /// character index, clamping positions that fall outside the document.
+    pub fn position_to_char(&self, line: usize, character: usize) -> usize {
+        let Some(start) = self.line_start_char(line + 1) else {
+            return self.char_count;
+        };
+        let end = self.line_end_char(line + 1).unwrap_or(self.char_count);
+        let mut units = 0usize;
+        let mut index = start;
+        for c in self.text.chars().skip(start).take(end - start) {
+            let width = c.len_utf16();
+            if character < units + width {
+                return index;
+            }
+            units += width;
+            index += 1;
+        }
+        index
+    }
+
+    /// Converts a character index into an LSP position (0-based line and
+    /// UTF-16 column).
+    pub fn char_to_position(&self, char_index: usize) -> (usize, usize) {
+        let index = char_index.min(self.char_count);
+        let (line, _) = self.line_col(index);
+        let start = self.line_starts[line - 1];
+        let units = self
+            .text
+            .chars()
+            .skip(start)
+            .take(index - start)
+            .map(char::len_utf16)
+            .sum();
+        (line - 1, units)
     }
 
     pub fn char_slice(&self, range: Range<usize>) -> String {

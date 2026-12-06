@@ -14,6 +14,11 @@ pub enum FileKind {
     Html,
     Css,
     JavaScript,
+    TypeScript,
+    Python,
+    C,
+    Cpp,
+    Go,
     Xml,
     Ini,
     Other,
@@ -40,7 +45,12 @@ impl FileKind {
             "log" => Self::Log,
             "html" | "htm" => Self::Html,
             "css" => Self::Css,
-            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Self::JavaScript,
+            "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
+            "py" | "pyi" | "pyw" => Self::Python,
+            "c" | "h" => Self::C,
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Self::Cpp,
+            "go" => Self::Go,
+            "js" | "mjs" | "cjs" | "jsx" => Self::JavaScript,
             "xml" | "svg" => Self::Xml,
             "ini" | "cfg" | "conf" | "properties" => Self::Ini,
             _ => Self::Other,
@@ -61,6 +71,11 @@ impl FileKind {
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Python => "Python",
+            Self::C => "C",
+            Self::Cpp => "C++",
+            Self::Go => "Go",
             Self::Xml => "XML",
             Self::Ini => "Config",
             Self::Other => "Text",
@@ -89,6 +104,11 @@ impl FileKind {
             Self::Html => "html",
             Self::Css => "css",
             Self::JavaScript => "js",
+            Self::TypeScript => "ts",
+            Self::Python => "py",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Go => "go",
             Self::Xml => "xml",
             Self::Ini => "ini",
         }
@@ -101,10 +121,19 @@ mod tests {
 
     #[test]
     fn extensions_map_to_kinds() {
-        assert_eq!(FileKind::from_path(Some(Path::new("a.md"))), FileKind::Markdown);
+        assert_eq!(
+            FileKind::from_path(Some(Path::new("a.md"))),
+            FileKind::Markdown
+        );
         assert_eq!(FileKind::from_path(Some(Path::new("a.RS"))), FileKind::Rust);
-        assert_eq!(FileKind::from_path(Some(Path::new("a.json"))), FileKind::Json);
-        assert_eq!(FileKind::from_path(Some(Path::new("a.xyz"))), FileKind::Other);
+        assert_eq!(
+            FileKind::from_path(Some(Path::new("a.json"))),
+            FileKind::Json
+        );
+        assert_eq!(
+            FileKind::from_path(Some(Path::new("a.xyz"))),
+            FileKind::Other
+        );
         assert_eq!(FileKind::from_path(Some(Path::new("a"))), FileKind::Plain);
         assert_eq!(FileKind::from_path(None), FileKind::Plain);
     }

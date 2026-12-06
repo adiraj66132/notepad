@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use encoding_rs::{UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
+use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 
 use crate::document::{EncodingSpec, Eol};
 
@@ -145,8 +145,7 @@ pub fn decode(bytes: &[u8]) -> (String, EncodingSpec) {
     }
 
     // No BOM and not valid UTF-8: guess the legacy encoding (usually Windows-1252).
-    let mut detector =
-        chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     detector.feed(bytes, true);
     let guessed = detector.guess(None, chardetng::Utf8Detection::Allow);
     let encoding = if guessed == UTF_16LE || guessed == UTF_16BE {

@@ -58,6 +58,10 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                         focus: true,
                     };
                 }
+                if item(ui, "Complete", "Ctrl+Space") {
+                    ui.close();
+                    app.request_completion();
+                }
                 ui.separator();
                 if item(ui, "Select All", "Ctrl+A") {
                     ui.close();

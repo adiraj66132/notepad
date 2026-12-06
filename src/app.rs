@@ -103,6 +103,11 @@ pub struct NotepadApp {
     pub selection_chars: usize,
     pub focus_editor: bool,
     pub reveal_cursor: bool,
+    pub vim: crate::vim::VimState,
+    pub lsp: crate::lsp::LspState,
+    pub editor_rect: Option<egui::Rect>,
+    pub editor_galley: Option<(std::sync::Arc<egui::Galley>, egui::Pos2)>,
+    pub editor_cursor_pos: Option<egui::Pos2>,
     toast: Option<(String, f64)>,
     last_title: String,
 }
@@ -131,6 +136,11 @@ impl NotepadApp {
             selection_chars: 0,
             focus_editor: true,
             reveal_cursor: false,
+            vim: crate::vim::VimState::default(),
+            lsp: crate::lsp::LspState::default(),
+            editor_rect: None,
+            editor_galley: None,
+            editor_cursor_pos: None,
             toast: None,
             last_title: String::new(),
         };
@@ -182,6 +192,8 @@ impl NotepadApp {
         let mut goto = false;
         let mut zoom_step = 0.0f32;
         let mut zoom_reset = false;
+        let mut toggle_vim = false;
+        let mut completion = false;
 
         let shift_command = Modifiers {
             shift: true,
@@ -231,6 +243,12 @@ impl NotepadApp {
             if input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Num0)) {
                 zoom_reset = true;
             }
+            if input.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::V)) {
+                toggle_vim = true;
+            }
+            if input.consume_shortcut(&KeyboardShortcut::new(ctrl, Key::Space)) {
+                completion = true;
+            }
         });
 
         for action in actions {
@@ -256,6 +274,12 @@ impl NotepadApp {
         if zoom_reset {
             self.set_zoom(1.0);
         }
+        if toggle_vim {
+            crate::vim::VimState::toggle(self);
+        }
+        if completion {
+            self.request_completion();
+        }
     }
 
     fn handle_zoom_gesture(&mut self) {
@@ -268,7 +292,8 @@ impl NotepadApp {
     fn update_title(&mut self) {
         let title = format!("{} - {APP_NAME}", self.doc.title());
         if title != self.last_title {
-            self.ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
     }
@@ -317,6 +342,9 @@ impl NotepadApp {
         self.cursor_line = 1;
         self.cursor_col = 1;
         self.selection_chars = 0;
+        self.vim.reset_for_new_document();
+        self.lsp.dismiss_completion();
+        self.lsp.hover = None;
         self.reset_editor_state();
         self.toast("New document".to_owned());
     }
@@ -461,6 +489,9 @@ impl NotepadApp {
                 self.cursor_line = 1;
                 self.cursor_col = 1;
                 self.selection_chars = 0;
+                self.vim.reset_for_new_document();
+                self.lsp.dismiss_completion();
+                self.lsp.hover = None;
                 self.dialog = Dialog::None;
                 self.reset_editor_state();
                 self.toast(format!(
@@ -537,6 +568,333 @@ impl NotepadApp {
         self.ctx.request_repaint();
     }
 
+    /// Character index of the primary editor caret.
+    pub fn editor_cursor(&self) -> usize {
+        TextEditState::load(&self.ctx, editor_id())
+            .and_then(|state| state.cursor.char_range())
+            .map_or(0, |range| range.primary.index.0.min(self.doc.char_count()))
+    }
+
+    /// Move the editor caret, optionally extending a selection back to `anchor`.
+    pub fn set_editor_cursor(&mut self, char_index: usize, anchor: Option<usize>, reveal: bool) {
+        let id = editor_id();
+        let mut state = TextEditState::load(&self.ctx, id).unwrap_or_default();
+        let index = char_index.min(self.doc.char_count());
+        let cursor_range = match anchor {
+            Some(anchor) => CCursorRange::two(
+                CCursor::new(anchor.min(self.doc.char_count())),
+                CCursor::new(index),
+            ),
+            None => CCursorRange::one(CCursor::new(index)),
+        };
+        state.cursor.set_char_range(Some(cursor_range));
+        state.store(&self.ctx, id);
+        self.ctx.memory_mut(|memory| memory.request_focus(id));
+        self.focus_editor = false;
+        self.reveal_cursor = reveal;
+        self.ctx.request_repaint();
+    }
+
+    /// Record the current text and caret as an undo point. Used by Vim commands
+    /// so that `u` can undo them together with regular edits.
+    pub fn push_undo_point(&self) {
+        let id = editor_id();
+        let Some(mut state) = TextEditState::load(&self.ctx, id) else {
+            return;
+        };
+        let range = state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(range, self.doc.text.clone()));
+        state.set_undoer(undoer);
+        state.store(&self.ctx, id);
+    }
+
+    /// Replace a character range and place the caret at `cursor`.
+    pub fn vim_replace(&mut self, range: Range<usize>, replacement: &str, cursor: usize) {
+        if range.start > self.doc.char_count() || range.end > self.doc.char_count() {
+            return;
+        }
+        self.push_undo_point();
+        self.doc
+            .replace_ranges(std::slice::from_ref(&range), replacement);
+        self.on_text_changed();
+        self.set_editor_cursor(cursor, None, true);
+    }
+
+    pub fn vim_undo(&mut self) {
+        let id = editor_id();
+        let Some(mut state) = TextEditState::load(&self.ctx, id) else {
+            return;
+        };
+        let range = state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+        let current = (range, self.doc.text.clone());
+        let mut undoer = state.undoer();
+        let Some((cursor_range, text)) = undoer.undo(&current).cloned() else {
+            self.toast("Already at the oldest change".to_owned());
+            return;
+        };
+        self.doc.text = text;
+        self.doc.refresh_metrics();
+        self.find.dirty = true;
+        self.lsp.mark_dirty(self.ctx.input(|i| i.time));
+        state.cursor.set_char_range(Some(cursor_range));
+        state.set_undoer(undoer);
+        state.store(&self.ctx, id);
+        self.reveal_cursor = true;
+        self.ctx.request_repaint();
+    }
+
+    pub fn vim_redo(&mut self) {
+        let id = editor_id();
+        let Some(mut state) = TextEditState::load(&self.ctx, id) else {
+            return;
+        };
+        let range = state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+        let current = (range, self.doc.text.clone());
+        let mut undoer = state.undoer();
+        let Some((cursor_range, text)) = undoer.redo(&current).cloned() else {
+            self.toast("Already at the newest change".to_owned());
+            return;
+        };
+        self.doc.text = text;
+        self.doc.refresh_metrics();
+        self.find.dirty = true;
+        self.lsp.mark_dirty(self.ctx.input(|i| i.time));
+        state.cursor.set_char_range(Some(cursor_range));
+        state.set_undoer(undoer);
+        state.store(&self.ctx, id);
+        self.reveal_cursor = true;
+        self.ctx.request_repaint();
+    }
+
+    pub fn vim_register_charwise(&mut self, range: Range<usize>) {
+        let text = self.doc.char_slice(range);
+        self.vim.set_register(text, false);
+    }
+
+    pub fn vim_register_linewise(&mut self, range: Range<usize>) {
+        let mut text = self.doc.char_slice(range);
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        self.vim.set_register(text, true);
+    }
+
+    pub fn vim_register_linewise_lines(&mut self, line: usize, count: usize) {
+        let last = (line + count.saturating_sub(1)).min(self.doc.line_count());
+        let (Some(start), Some(end)) =
+            (self.doc.line_start_char(line), self.doc.line_end_char(last))
+        else {
+            return;
+        };
+        let end = if end < self.doc.char_count() {
+            end + 1
+        } else {
+            end
+        };
+        self.vim_register_linewise(start..end);
+    }
+
+    /// Copy the current Vim register to the system clipboard.
+    pub fn copy_register(&self) {
+        if let Some(register) = self.vim.register() {
+            self.ctx.copy_text(register.text.clone());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Language server
+
+    fn sync_lsp(&mut self) {
+        let now = self.ctx.input(|input| input.time);
+        self.lsp
+            .sync(&self.ctx, self.doc.path.as_deref(), &self.doc.text, now);
+    }
+
+    pub fn request_completion(&mut self) {
+        if !self.ctx.memory(|memory| memory.has_focus(editor_id())) {
+            return;
+        }
+        let cursor = self.editor_cursor().min(self.doc.char_count());
+        let chars: Vec<char> = self.doc.text.chars().take(cursor).collect();
+        let mut start = cursor;
+        while start > 0 && is_word_char(chars[start - 1]) {
+            start -= 1;
+        }
+
+        let (line, character) = self.doc.char_to_position(cursor);
+        if let Err(message) = self.lsp.request_completion(line, character, start) {
+            self.toast(message.to_owned());
+        }
+    }
+
+    /// Indices into the completion list that match the word under the caret.
+    pub fn completion_matches(&self) -> Vec<usize> {
+        let Some(popup) = &self.lsp.completion else {
+            return Vec::new();
+        };
+        let cursor = self.editor_cursor().min(self.doc.char_count());
+        if cursor < popup.start {
+            return Vec::new();
+        }
+        let prefix = self.doc.char_slice(popup.start..cursor).to_lowercase();
+
+        popup
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.label.to_lowercase().starts_with(&prefix))
+            .map(|(index, _)| index)
+            .take(200)
+            .collect()
+    }
+
+    pub fn apply_completion(&mut self, index: usize) {
+        let Some(popup) = self.lsp.completion.take() else {
+            return;
+        };
+        let Some(item) = popup.items.get(index) else {
+            return;
+        };
+        let cursor = self.editor_cursor().min(self.doc.char_count());
+        let start = popup.start.min(cursor);
+        let insert = item.insert.clone();
+        self.push_undo_point();
+        self.doc
+            .replace_ranges(std::slice::from_ref(&(start..cursor)), &insert);
+        self.on_text_changed();
+        let end = start + insert.chars().count();
+        self.set_editor_cursor(end, None, false);
+        self.focus_editor = true;
+    }
+
+    /// Arrow keys, Enter/Tab and Escape while the completion popup is open.
+    pub fn handle_completion_keys(&mut self) {
+        if self.lsp.completion.is_none() {
+            return;
+        }
+        let matches = self.completion_matches();
+        if matches.is_empty() {
+            self.lsp.dismiss_completion();
+            return;
+        }
+
+        let mut up = 0usize;
+        let mut down = 0usize;
+        let mut accept = false;
+        let mut dismiss = false;
+        self.ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !modifiers.is_none() {
+                    return true;
+                }
+                match key {
+                    Key::ArrowUp => {
+                        up += 1;
+                        false
+                    }
+                    Key::ArrowDown => {
+                        down += 1;
+                        false
+                    }
+                    Key::Enter | Key::Tab => {
+                        accept = true;
+                        false
+                    }
+                    Key::Escape => {
+                        dismiss = true;
+                        false
+                    }
+                    _ => true,
+                }
+            });
+        });
+
+        if dismiss {
+            self.lsp.dismiss_completion();
+            return;
+        }
+
+        let len = matches.len();
+        let selected_slot = &mut self
+            .lsp
+            .completion
+            .as_mut()
+            .expect("completion was open")
+            .selected;
+        *selected_slot = (*selected_slot + down + len - (up % len)) % len;
+
+        if accept {
+            let visible = *selected_slot;
+            self.apply_completion(matches[visible]);
+        }
+    }
+
+    fn update_lsp_hover(&mut self) {
+        let now = self.ctx.input(|input| input.time);
+        let Some((galley, galley_pos)) = self.editor_galley.clone() else {
+            return;
+        };
+        let Some(rect) = self.editor_rect else {
+            return;
+        };
+        let Some(pointer) = self.ctx.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        if !rect.contains(pointer) {
+            return;
+        }
+        if self.ctx.input(|input| input.pointer.any_down()) {
+            return;
+        }
+
+        if let Some(hover) = &self.lsp.hover
+            && hover.pos.distance(pointer) > 36.0
+        {
+            self.lsp.hover = None;
+        }
+        if !self.lsp.hover_request_allowed(now) {
+            return;
+        }
+
+        let char_count = self.doc.char_count();
+        if char_count == 0 {
+            return;
+        }
+        let cursor = galley
+            .cursor_from_pos(pointer - galley_pos)
+            .index
+            .0
+            .min(char_count - 1);
+        let Some(character) = self.doc.char_at(cursor) else {
+            return;
+        };
+        if character.is_whitespace() {
+            return;
+        }
+
+        let (line, column) = self.doc.char_to_position(cursor);
+        self.lsp.request_hover(line, column, pointer, now);
+    }
+
     pub fn editor_selection(&self) -> Option<Range<usize>> {
         let state = TextEditState::load(&self.ctx, editor_id())?;
         let range = state.cursor.char_range()?;
@@ -554,6 +912,8 @@ impl NotepadApp {
     pub fn on_text_changed(&mut self) {
         self.doc.refresh_metrics();
         self.find.dirty = true;
+        let now = self.ctx.input(|input| input.time);
+        self.lsp.mark_dirty(now);
     }
 
     // ------------------------------------------------------------------
@@ -773,9 +1133,12 @@ impl NotepadApp {
 impl eframe::App for NotepadApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.apply_theme();
+        self.sync_lsp();
         self.handle_dropped_files();
         self.handle_close_request();
         self.handle_shortcuts();
+        self.handle_completion_keys();
+        crate::vim::handle(self);
         self.handle_zoom_gesture();
         self.update_title();
 
@@ -783,7 +1146,10 @@ impl eframe::App for NotepadApp {
         ui::find_bar::show(self, ui);
         ui::status_bar::show(self, ui);
         ui::editor::show(self, ui);
+        ui::completion::show(self, ui);
+        ui::hover::show(self, ui);
         ui::dialogs::show(self, ui);
+        self.update_lsp_hover();
 
         let _ = &ui;
     }
@@ -800,6 +1166,10 @@ impl Drop for NotepadApp {
 
 fn fold_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// Finds all (non-overlapping) matches of `query` in `text`, returning character ranges.
