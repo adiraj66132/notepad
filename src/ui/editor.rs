@@ -62,12 +62,18 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                     let desired_rows =
                         ((ui.available_height() / row_height).ceil() as usize).max(1);
 
+                    // Use a flat frame: the default TextEdit frame turns blue
+                    // while focused, which looks out of place in a plain editor.
+                    let frame = egui::Frame::new()
+                        .fill(ui.visuals().text_edit_bg_color())
+                        .inner_margin(egui::Margin::symmetric(8, 4));
+
                     let output = egui::TextEdit::multiline(&mut app.doc.text)
                         .id(crate::app::editor_id())
                         .font(font_id.clone())
                         .desired_width(desired_width)
                         .desired_rows(desired_rows)
-                        .margin(egui::Margin::symmetric(8, 4))
+                        .frame(frame)
                         .lock_focus(true)
                         .show(ui);
 
