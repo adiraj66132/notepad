@@ -18,6 +18,11 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Notepad")
         .with_app_id("notepad")
+        .with_icon(egui::IconData {
+            rgba: include_bytes!("../assets/notepad.rgba").to_vec(),
+            width: 256,
+            height: 256,
+        })
         .with_inner_size([settings.window.width, settings.window.height])
         .with_min_inner_size([480.0, 320.0])
         .with_maximized(settings.window.maximized);

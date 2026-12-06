@@ -1,3 +1,5 @@
+<img src="assets/notepad-256.png" width="72" alt="Notepad icon" align="left">
+
 # Notepad
 
 A small, fast plain-text editor for Windows, written in Rust with egui/eframe.
