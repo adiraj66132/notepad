@@ -82,6 +82,20 @@ and their servers:
 | C++ (`.cpp`, `.hpp`, …) | `clangd` |
 | Go (`.go`) | `gopls` |
 
+## Download and install
+
+Two ways to get Notepad:
+
+- **Portable zip** — extract `notepad.exe` anywhere and run it. No install
+  needed. Build it yourself with `scripts/package.ps1`, or grab the asset from
+  the **Releases** page of this repository (created automatically when a
+  `v*` tag is pushed).
+- **Installer wizard** — `packaging/notepad.iss` is a ready-to-use
+  [Inno Setup](https://jrsoftware.org/isinfo.php) script. Compile it with
+  `iscc packaging\notepad.iss` to produce `dist\NotepadSetup-<version>.exe`,
+  a standard Windows setup wizard with Start Menu shortcuts, a desktop icon
+  and an uninstaller.
+
 ## Build and run
 
 ```powershell
@@ -91,6 +105,11 @@ cargo run --release -- samples\sample.rs
 The release executable is `target\release\notepad.exe`. It uses the Windows GUI
 subsystem, so it starts without a console window. It is a single self-contained
 executable; no installer or runtime is required.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Notepad is built with free and open-source
+software; the About dialog lists the components and their licenses.
 
 ## Tests
 

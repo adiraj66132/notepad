@@ -1,8 +1,22 @@
-use eframe::egui::{self, Key, Modifiers};
+use eframe::egui::{self, Key, Modifiers, RichText};
 use egui::Modal;
 
 use crate::app::{APP_NAME, Dialog, NotepadApp, OpenWarning, UnsavedChoice};
 use crate::ui::theme;
+
+/// FOSS components shipped in the binary, with their license identifiers.
+const CREDITS: &[(&str, &str)] = &[
+    ("egui / eframe (GUI)", "MIT OR Apache-2.0"),
+    ("epaint · emath · ecolor (rendering)", "MIT OR Apache-2.0"),
+    ("rfd (native file dialogs)", "MIT"),
+    (
+        "encoding_rs (text encodings)",
+        "Apache-2.0 OR MIT + BSD-3-Clause",
+    ),
+    ("chardetng (encoding detection)", "Apache-2.0 OR MIT"),
+    ("serde / serde_json (settings)", "MIT OR Apache-2.0"),
+    ("winresource (Windows resources)", "MIT"),
+];
 
 pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
     if app.dialog == Dialog::None {
@@ -172,13 +186,32 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
         Dialog::About => {
             let mut close = false;
             let modal = Modal::new(egui::Id::unique("about_dialog")).show(&ctx, |ui| {
-                ui.set_max_width(420.0);
+                ui.set_max_width(460.0);
                 ui.heading(APP_NAME);
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.add_space(4.0);
                 ui.label("A small, fast text editor for Windows.");
                 ui.label("Built with Rust and egui.");
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                ui.strong("Open-source credits");
+                ui.label(
+                    RichText::new("Notepad is free software under the MIT license and is built with free and open-source software:")
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(170.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (name, license) in CREDITS {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(*name).strong());
+                                ui.weak(format!("— {license}"));
+                            });
+                        }
+                    });
+                ui.add_space(10.0);
                 if ui.button("Close").clicked() {
                     close = true;
                 }

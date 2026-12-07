@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Create package
+        shell: powershell
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $stage = "dist\notepad-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\notepad.exe "$stage\notepad.exe"
+          Copy-Item LICENSE "$stage\LICENSE"
+          Copy-Item README.md "$stage\README.md"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -CompressionLevel Optimal
+          echo "package=$stage.zip" >> $env:GITHUB_ENV
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepad-zip
+          path: dist/notepad-*-windows-x86_64.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/notepad-*-windows-x86_64.zip
+          generate_release_notes: true
