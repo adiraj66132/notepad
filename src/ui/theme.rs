@@ -1,18 +1,19 @@
 //! Shared visual language for the app: corner radii and interaction states.
 //!
-//! Rounded surfaces that contain other rounded surfaces follow the
-//! concentric-radius rule: an inner surface inset by `i` from an outer surface
-//! with radius `r` gets radius `r - i`, so both curves stay parallel.
+//! The UI uses square corners throughout (radius 0), like the classic
+//! Notepad: menus, dialogs, tooltips, buttons, fields and hover highlights
+//! are all sharp-edged. `concentric_radius` is kept so any future radius
+//! still stays consistent across nested surfaces.
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 
-/// Radius of the outermost rounded surfaces (menus, dialogs, tooltips).
-pub const OUTER_RADIUS: u8 = 12;
+/// Radius of the outermost surfaces (menus, dialogs, tooltips).
+pub const OUTER_RADIUS: u8 = 0;
 
 /// Radius used by controls: buttons, menu highlights and text fields.
-pub const INNER_RADIUS: u8 = 6;
+pub const INNER_RADIUS: u8 = 0;
 
-/// Inset between a menu's rounded edge and its items.
+/// Inset between a menu's edge and its items.
 pub const MENU_INSET: u8 = 6;
 
 const _: () = assert!(concentric_radius(OUTER_RADIUS, MENU_INSET) == INNER_RADIUS);
@@ -61,10 +62,10 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// A flat, softly rounded frame for single-line text fields.
+/// A flat, square frame for single-line text fields.
 ///
-/// Small fields keep a rounded hover/focus ring so they still read as
-/// interactive, while the main editor stays completely flat.
+/// Fields keep a subtle hover/focus ring so they still read as interactive,
+/// while the main editor stays completely flat.
 pub fn text_edit_frame(ui: &egui::Ui, id: egui::Id) -> egui::Frame {
     let focused = ui.memory(|memory| memory.has_focus(id));
     let hovered = ui
@@ -121,7 +122,6 @@ mod tests {
         // Never underflow for a big inset in a tiny container.
         assert_eq!(concentric_radius(4, 8), 0);
     }
-
     #[test]
     fn both_themes_share_the_same_radii() {
         let ctx = egui::Context::default();

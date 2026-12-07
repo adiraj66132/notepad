@@ -269,5 +269,5 @@ fn paint_vim_cursor(ui: &egui::Ui, output: &egui::text_edit::TextEditOutput, app
     } else {
         ui.visuals().selection.bg_fill.gamma_multiply(0.55)
     };
-    ui.painter().rect_filled(rect, 1.0, color);
+    ui.painter().rect_filled(rect, 0.0, color);
 }
