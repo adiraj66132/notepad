@@ -11,7 +11,7 @@ use eframe::egui::{self, Event, Key, Modifiers};
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 
-use crate::app::{NotepadApp, editor_id};
+use crate::app::{Action, NotepadApp, editor_id};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -47,6 +47,7 @@ pub struct VimState {
     pending: Option<char>,
     register: Option<Register>,
     visual_anchor: Option<usize>,
+    command_line: Option<String>,
 }
 
 impl VimState {
@@ -55,12 +56,30 @@ impl VimState {
         self.enabled && self.mode != Mode::Insert
     }
 
+    /// Is the Ex command line (`:`) open?
+    pub fn is_command_line_open(&self) -> bool {
+        self.command_line.is_some()
+    }
+
+    pub fn command_line(&self) -> Option<&str> {
+        self.command_line.as_deref()
+    }
+
+    /// Open the Ex command line (`:w`, `:wq`, ...).
+    pub fn open_command_line(&mut self) {
+        self.count = None;
+        self.pending = None;
+        self.visual_anchor = None;
+        self.command_line = Some(String::new());
+    }
+
     pub fn toggle(app: &mut NotepadApp) {
         let state = &mut app.vim;
         state.enabled = !state.enabled;
         state.count = None;
         state.pending = None;
         state.visual_anchor = None;
+        state.command_line = None;
         state.mode = if state.enabled {
             Mode::Normal
         } else {
@@ -103,6 +122,7 @@ impl VimState {
         self.count = None;
         self.pending = None;
         self.visual_anchor = None;
+        self.command_line = None;
         if self.enabled {
             self.mode = Mode::Normal;
         }
@@ -114,6 +134,12 @@ pub fn handle(app: &mut NotepadApp) {
     if !app.vim.enabled {
         return;
     }
+
+    if app.vim.is_command_line_open() {
+        handle_command_line(app);
+        return;
+    }
+
     if !app.ctx.memory(|memory| memory.has_focus(editor_id())) {
         return;
     }
@@ -363,9 +389,117 @@ fn on_key(app: &mut NotepadApp, key: Key, modifiers: Modifiers, _repeat: bool) {
         (Key::P, false) => paste(app, false),
         (Key::P, true) => paste(app, true),
         (Key::U, false) => app.vim_undo(),
+        (Key::Colon, false) => app.vim.open_command_line(),
         _ => {}
     }
     update_status(app);
+}
+
+// ----------------------------------------------------------------------
+// Ex command line (`:`)
+
+/// What a parsed `:` command asks the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExCommand {
+    Write,
+    WriteQuit,
+    WriteQuitForce,
+    Quit,
+    QuitForce,
+    Noop,
+    Unknown(String),
+}
+
+/// Parse the text typed after `:` in the Ex command line.
+pub fn parse_ex_command(line: &str) -> ExCommand {
+    match line.trim() {
+        "w" => ExCommand::Write,
+        "wq" | "x" => ExCommand::WriteQuit,
+        "wq!" => ExCommand::WriteQuitForce,
+        "q" => ExCommand::Quit,
+        "q!" => ExCommand::QuitForce,
+        "" => ExCommand::Noop,
+        other => ExCommand::Unknown(other.to_owned()),
+    }
+}
+
+fn handle_command_line(app: &mut NotepadApp) {
+    let events = app.ctx.input_mut(|input| std::mem::take(&mut input.events));
+    let mut keep = Vec::with_capacity(events.len());
+    let mut submitted = false;
+
+    for event in events {
+        match event {
+            Event::Key {
+                key, pressed: true, ..
+            } => match key {
+                Key::Enter => submitted = true,
+                Key::Escape => app.vim.command_line = None,
+                Key::Backspace => {
+                    if let Some(line) = &mut app.vim.command_line {
+                        line.pop();
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                if let Some(line) = &mut app.vim.command_line {
+                    let room = 80usize.saturating_sub(line.chars().count());
+                    if room > 0 {
+                        line.push_str(&text.chars().take(room).collect::<String>());
+                    }
+                }
+            }
+            other => keep.push(other),
+        }
+    }
+    app.ctx.input_mut(|input| input.events = keep);
+
+    if submitted {
+        if let Some(line) = app.vim.command_line.take() {
+            execute_command_line(app, &line);
+        }
+    } else {
+        app.ctx.request_repaint();
+    }
+}
+
+fn execute_command_line(app: &mut NotepadApp, line: &str) {
+    match parse_ex_command(line) {
+        ExCommand::Noop => {}
+        ExCommand::Write => {
+            if !app.save(false) {
+                app.toast("Save cancelled".to_owned());
+            }
+        }
+        ExCommand::WriteQuit => {
+            if app.save(false) {
+                app.request_action(Action::Close);
+            } else {
+                app.toast("Save cancelled".to_owned());
+            }
+        }
+        ExCommand::WriteQuitForce => {
+            if app.save(false) {
+                app.doc.discard_changes();
+                app.request_action(Action::Close);
+            } else {
+                app.toast("Save cancelled".to_owned());
+            }
+        }
+        ExCommand::Quit => {
+            // If the document is dirty this opens the normal "Save changes?" dialog.
+            app.request_action(Action::Close);
+        }
+        ExCommand::QuitForce => {
+            app.doc.discard_changes();
+            app.request_action(Action::Close);
+        }
+        ExCommand::Unknown(command) => {
+            app.toast(format!("E492: Not an editor command: {command}"));
+        }
+    }
+    app.ctx.request_repaint();
 }
 
 fn update_status(_app: &mut NotepadApp) {}
@@ -1092,5 +1226,20 @@ mod tests {
         assert_eq!(word_forward(&text, 0), 0);
         assert_eq!(word_backward(&text, 0), 0);
         assert_eq!(word_end(&text, 0), 0);
+    }
+
+    #[test]
+    fn parses_ex_commands() {
+        assert_eq!(parse_ex_command("w"), ExCommand::Write);
+        assert_eq!(parse_ex_command(" wq "), ExCommand::WriteQuit);
+        assert_eq!(parse_ex_command("x"), ExCommand::WriteQuit);
+        assert_eq!(parse_ex_command("wq!"), ExCommand::WriteQuitForce);
+        assert_eq!(parse_ex_command("q"), ExCommand::Quit);
+        assert_eq!(parse_ex_command("q!"), ExCommand::QuitForce);
+        assert_eq!(parse_ex_command(""), ExCommand::Noop);
+        assert_eq!(
+            parse_ex_command("jump"),
+            ExCommand::Unknown("jump".to_owned())
+        );
     }
 }

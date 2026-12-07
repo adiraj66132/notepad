@@ -1145,6 +1145,7 @@ impl eframe::App for NotepadApp {
         ui::menu::show(self, ui);
         ui::find_bar::show(self, ui);
         ui::status_bar::show(self, ui);
+        ui::ex_bar::show(self, ui);
         ui::editor::show(self, ui);
         ui::completion::show(self, ui);
         ui::hover::show(self, ui);

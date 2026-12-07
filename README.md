@@ -56,6 +56,18 @@ In Vim mode, `Alt+V` still toggles the mode off. `Esc` returns to normal mode;
 `w b e`, `0 ^ $`, `gg G`, `i a I A o O`, `x`, `dd yy dw d$ d0`, `p P`, and
 visual mode via `v` / `V`.
 
+Pressing `:` opens a Vim-style command line:
+
+| Command | Action |
+| --- | --- |
+| `:w` | Save |
+| `:wq` / `:x` | Save and close |
+| `:q` | Close (asks about unsaved changes) |
+| `:q!` | Close without saving |
+| `:wq!` | Save and close unconditionally |
+
+`Esc` cancels the command line; an unknown command shows `E492` in the status bar.
+
 ### LSP servers
 
 Notepad spawns the server via `PATH`; no server is bundled. Supported languages

@@ -1,6 +1,7 @@
 pub mod completion;
 pub mod dialogs;
 pub mod editor;
+pub mod ex_bar;
 pub mod find_bar;
 pub mod hover;
 pub mod menu;
