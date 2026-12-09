@@ -28,6 +28,14 @@ pub fn apply(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         style.animation_time = 0.14;
         style.spacing.menu_margin = Margin::same(MENU_INSET as i8);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+
+        // Desktop-style scrollbars: always visible, reserve their space, and
+        // stay a comfortable width instead of the thin floating overlay.
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
+        style.spacing.scroll.bar_width = 10.0;
+        style.spacing.scroll.bar_inner_margin = 2.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
 
         let visuals = &mut style.visuals;
         visuals.window_corner_radius = CornerRadius::same(OUTER_RADIUS);
@@ -130,6 +138,9 @@ mod tests {
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let style = ctx.style_of(theme);
             assert_eq!(style.spacing.menu_margin, Margin::same(MENU_INSET as i8));
+            assert!(!style.spacing.scroll.floating);
+            assert_eq!(style.spacing.scroll.bar_width, 10.0);
+            assert_eq!(style.spacing.button_padding, egui::vec2(8.0, 3.0));
             assert_eq!(
                 style.visuals.menu_corner_radius,
                 CornerRadius::same(OUTER_RADIUS)

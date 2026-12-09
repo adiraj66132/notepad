@@ -174,7 +174,7 @@ pub fn handle(app: &mut NotepadApp) {
                 } else if pressed && (modifiers.ctrl || modifiers.command) {
                     // Leave Ctrl+Z / Ctrl+Y and other shortcuts to the text editor.
                     if key == Key::R {
-                        app.vim_redo();
+                        app.redo();
                     } else {
                         keep.push(Event::Key {
                             key,
@@ -189,9 +189,9 @@ pub fn handle(app: &mut NotepadApp) {
             Event::Text(_)
             | Event::Paste(_)
             | Event::PasteImage(_)
-            | Event::MiddleClickPaste { .. }
-            | Event::Copy
-            | Event::Cut => {}
+            | Event::MiddleClickPaste { .. } => {}
+            // Keep Copy/Cut so a mouse-selected range can still be copied or
+            // cut with the usual Windows shortcuts in command mode.
             other => keep.push(other),
         }
     }
@@ -265,7 +265,7 @@ fn on_key(app: &mut NotepadApp, key: Key, modifiers: Modifiers, _repeat: bool) {
                 .map_or(app.doc.line_count(), |count| count as usize);
             goto_line(app, line);
         }
-        update_status(app);
+
         return;
     }
 
@@ -291,7 +291,6 @@ fn on_key(app: &mut NotepadApp, key: Key, modifiers: Modifiers, _repeat: bool) {
                 .saturating_mul(10)
                 .saturating_add(digit);
             app.vim.count = Some(count.max(1));
-            update_status(app);
         }
         return;
     }
@@ -323,7 +322,6 @@ fn on_key(app: &mut NotepadApp, key: Key, modifiers: Modifiers, _repeat: bool) {
         }
         (Key::G, false) => {
             app.vim.pending = Some('g');
-            update_status(app);
         }
         (Key::I, false) => enter_insert(app, app.editor_cursor()),
         (Key::I, true) => {
@@ -351,19 +349,22 @@ fn on_key(app: &mut NotepadApp, key: Key, modifiers: Modifiers, _repeat: bool) {
         (Key::O, true) => open_line(app, true),
         (Key::V, false) => toggle_visual(app, false),
         (Key::V, true) => toggle_visual(app, true),
-        (Key::X, false) => delete_chars(app, 1),
-        (Key::X, true) => delete_chars_backward(app, 1),
+        (Key::X, false) => {
+            let count = take_count(app);
+            delete_chars(app, count);
+        }
+        (Key::X, true) => {
+            let count = take_count(app);
+            delete_chars_backward(app, count);
+        }
         (Key::D, false) => {
             app.vim.pending = Some('d');
-            update_status(app);
         }
         (Key::Y, false) => {
             app.vim.pending = Some('y');
-            update_status(app);
         }
         (Key::C, false) => {
             app.vim.pending = Some('c');
-            update_status(app);
         }
         (Key::D, true) => {
             let cursor = app.editor_cursor();
@@ -388,11 +389,11 @@ fn on_key(app: &mut NotepadApp, key: Key, modifiers: Modifiers, _repeat: bool) {
         }
         (Key::P, false) => paste(app, false),
         (Key::P, true) => paste(app, true),
-        (Key::U, false) => app.vim_undo(),
-        (Key::Colon, false) => app.vim.open_command_line(),
+        (Key::U, false) => app.undo(),
+        // `:` is Shift+; on most layouts, so the shift bit must not matter.
+        (Key::Colon, _) => app.vim.open_command_line(),
         _ => {}
     }
-    update_status(app);
 }
 
 // ----------------------------------------------------------------------
@@ -502,8 +503,6 @@ fn execute_command_line(app: &mut NotepadApp, line: &str) {
     app.ctx.request_repaint();
 }
 
-fn update_status(_app: &mut NotepadApp) {}
-
 // ----------------------------------------------------------------------
 // Motions
 
@@ -593,12 +592,11 @@ enum WordMotion {
 fn move_word(app: &mut NotepadApp, motion: WordMotion) {
     let count = take_count(app);
     let mut cursor = app.editor_cursor();
-    let chars: Vec<char> = app.doc.text.chars().collect();
     for _ in 0..count {
         cursor = match motion {
-            WordMotion::Forward => word_forward(&chars, cursor),
-            WordMotion::Backward => word_backward(&chars, cursor),
-            WordMotion::End => word_end(&chars, cursor),
+            WordMotion::Forward => word_forward(&app.doc, cursor),
+            WordMotion::Backward => word_backward(&app.doc, cursor),
+            WordMotion::End => word_end(&app.doc, cursor),
         };
     }
     app.set_editor_cursor(cursor, None, false);
@@ -618,65 +616,118 @@ fn class(c: char) -> u8 {
     }
 }
 
-/// Start of the next word (Vim's `w`).
-pub fn word_forward(chars: &[char], cursor: usize) -> usize {
-    let len = chars.len();
-    if cursor >= len {
-        return len;
+/// Start of the next word (Vim's `w`). Scans from the caret's byte offset, so
+/// large documents are never copied into a `Vec<char>` for a single motion.
+pub fn word_forward(doc: &crate::document::Document, cursor: usize) -> usize {
+    let char_count = doc.char_count();
+    if cursor >= char_count {
+        return char_count;
     }
 
     let mut index = cursor;
-    if chars[index].is_whitespace() {
-        while index < len && chars[index].is_whitespace() {
+    let mut chars = doc.text[doc.char_to_byte(cursor)..].chars().peekable();
+    let Some(&first) = chars.peek() else {
+        return char_count;
+    };
+
+    if first.is_whitespace() {
+        while let Some(&c) = chars.peek() {
+            if !c.is_whitespace() {
+                break;
+            }
+            chars.next();
             index += 1;
         }
     } else {
-        let current = class(chars[index]);
-        while index < len && !chars[index].is_whitespace() && class(chars[index]) == current {
+        let current = class(first);
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || class(c) != current {
+                break;
+            }
+            chars.next();
             index += 1;
         }
-        while index < len && chars[index].is_whitespace() {
+        while let Some(&c) = chars.peek() {
+            if !c.is_whitespace() {
+                break;
+            }
+            chars.next();
             index += 1;
         }
     }
-    index.min(len - 1)
+    index.min(char_count.saturating_sub(1))
 }
 
 /// Start of the previous word (Vim's `b`).
-pub fn word_backward(chars: &[char], cursor: usize) -> usize {
-    let len = chars.len();
-    if len == 0 || cursor == 0 {
+pub fn word_backward(doc: &crate::document::Document, cursor: usize) -> usize {
+    let char_count = doc.char_count();
+    if char_count == 0 || cursor == 0 {
         return 0;
     }
 
-    let mut index = cursor - 1;
-    while index > 0 && chars[index].is_whitespace() {
+    let mut index = cursor.min(char_count) - 1;
+    let mut chars = doc.text[..doc.char_to_byte(cursor)]
+        .chars()
+        .rev()
+        .peekable();
+
+    while index > 0 {
+        let Some(&c) = chars.peek() else {
+            return index;
+        };
+        if !c.is_whitespace() {
+            break;
+        }
+        chars.next();
         index -= 1;
     }
-    let current = class(chars[index]);
-    while index > 0 && !chars[index - 1].is_whitespace() && class(chars[index - 1]) == current {
+
+    let Some(&c) = chars.peek() else {
+        return index;
+    };
+    let current = class(c);
+    chars.next();
+    while index > 0 {
+        let Some(&previous) = chars.peek() else {
+            break;
+        };
+        if previous.is_whitespace() || class(previous) != current {
+            break;
+        }
+        chars.next();
         index -= 1;
     }
     index
 }
 
 /// Last character of the next word (Vim's `e`).
-pub fn word_end(chars: &[char], cursor: usize) -> usize {
-    let len = chars.len();
-    if len == 0 {
+pub fn word_end(doc: &crate::document::Document, cursor: usize) -> usize {
+    let char_count = doc.char_count();
+    if char_count == 0 {
         return 0;
     }
 
-    let mut index = (cursor + 1).min(len - 1);
-    while index < len && chars[index].is_whitespace() {
+    let start = (cursor + 1).min(char_count - 1);
+    let mut index = start;
+    let mut chars = doc.text[doc.char_to_byte(start)..].chars().peekable();
+
+    while let Some(&c) = chars.peek() {
+        if !c.is_whitespace() {
+            break;
+        }
+        chars.next();
         index += 1;
     }
-    if index >= len {
-        return len - 1;
-    }
-    let current = class(chars[index]);
-    while index + 1 < len && !chars[index + 1].is_whitespace() && class(chars[index + 1]) == current
-    {
+    let Some(&first) = chars.peek() else {
+        return char_count - 1;
+    };
+    let current = class(first);
+    chars.next();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() || class(c) != current {
+            break;
+        }
+        chars.next();
         index += 1;
     }
     index
@@ -784,7 +835,6 @@ fn apply_operator(app: &mut NotepadApp, operator: char, key: Key, shifted: bool)
         }
         _ => {}
     }
-    update_status(app);
 }
 
 fn apply_line_operator(app: &mut NotepadApp, operator: char, count: usize) {
@@ -811,7 +861,6 @@ fn apply_line_operator(app: &mut NotepadApp, operator: char, count: usize) {
         }
         _ => {}
     }
-    update_status(app);
 }
 
 struct Motion {
@@ -867,20 +916,19 @@ fn lines_between(doc: &crate::document::Document, first: usize, last: usize) -> 
     }
 }
 
-fn motion_word(app: &mut NotepadApp, cursor: usize, count: usize, motion: WordMotion) -> Motion {
-    let chars: Vec<char> = app.doc.text.chars().collect();
+fn motion_word(app: &NotepadApp, cursor: usize, count: usize, motion: WordMotion) -> Motion {
     let mut target = cursor;
     for _ in 0..count {
         target = match motion {
-            WordMotion::Forward => word_forward(&chars, target),
-            WordMotion::Backward => word_backward(&chars, target),
-            WordMotion::End => word_end(&chars, target),
+            WordMotion::Forward => word_forward(&app.doc, target),
+            WordMotion::Backward => word_backward(&app.doc, target),
+            WordMotion::End => word_end(&app.doc, target),
         };
     }
     let range = match motion {
         WordMotion::Forward => cursor.min(target)..cursor.max(target),
         WordMotion::Backward => target.min(cursor)..cursor.max(target),
-        WordMotion::End => cursor..(target + 1).min(chars.len().max(cursor)),
+        WordMotion::End => cursor..(target + 1).min(app.doc.char_count().max(cursor)),
     };
     Motion {
         range,
@@ -937,14 +985,16 @@ fn delete_chars_backward(app: &mut NotepadApp, count: usize) {
 fn open_line(app: &mut NotepadApp, above: bool) {
     let cursor = app.editor_cursor();
     let line = app.doc.line_col(cursor).0;
-    let at = if above {
-        app.doc.line_start_char(line).unwrap_or(cursor)
+    if above {
+        let at = app.doc.line_start_char(line).unwrap_or(cursor);
+        // The new line sits between `at` and the old first character.
+        app.vim_replace(at..at, "\n", at);
+        enter_insert(app, at);
     } else {
-        app.doc.line_end_char(line).unwrap_or(cursor)
-    };
-    let cursor_after = at + 1;
-    app.vim_replace(at..at, "\n", cursor_after);
-    enter_insert(app, cursor_after);
+        let at = app.doc.line_end_char(line).unwrap_or(cursor);
+        app.vim_replace(at..at, "\n", at + 1);
+        enter_insert(app, at + 1);
+    }
 }
 
 fn enter_insert(app: &mut NotepadApp, cursor: usize) {
@@ -1066,7 +1116,7 @@ fn handle_visual(app: &mut NotepadApp, key: Key, shifted: bool) -> bool {
         }
         (Key::D, false) | (Key::X, false) => {
             if let Some(range) = visual_range(app) {
-                app.vim_register_charwise(range.clone());
+                register_visual(app, range.clone());
                 let target = range.start;
                 app.vim_replace(range, "", target);
             }
@@ -1074,14 +1124,14 @@ fn handle_visual(app: &mut NotepadApp, key: Key, shifted: bool) -> bool {
         }
         (Key::Y, false) => {
             if let Some(range) = visual_range(app) {
-                app.vim_register_charwise(range);
+                register_visual(app, range);
                 app.copy_register();
             }
             leave_visual(app);
         }
         (Key::C, false) => {
             if let Some(range) = visual_range(app) {
-                app.vim_register_charwise(range.clone());
+                register_visual(app, range.clone());
                 let target = range.start;
                 app.vim_replace(range, "", target);
                 enter_insert(app, target);
@@ -1110,6 +1160,16 @@ fn leave_visual(app: &mut NotepadApp) {
     app.vim.visual_anchor = None;
     app.vim.count = None;
     app.set_editor_cursor(app.editor_cursor(), None, false);
+}
+
+/// Put a visual selection in the register, preserving whether it covered whole
+/// lines so `p` can paste it back line-wise.
+fn register_visual(app: &mut NotepadApp, range: std::ops::Range<usize>) {
+    if app.vim.mode == Mode::VisualLine {
+        app.vim_register_linewise(range);
+    } else {
+        app.vim_register_charwise(range);
+    }
 }
 
 fn visual_range(app: &NotepadApp) -> Option<std::ops::Range<usize>> {
@@ -1181,51 +1241,63 @@ fn key_digit(key: Key) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn chars(text: &str) -> Vec<char> {
-        text.chars().collect()
+    fn document(text: &str) -> crate::document::Document {
+        let mut doc = crate::document::Document::new();
+        doc.text = text.to_owned();
+        doc.refresh_metrics();
+        doc
     }
 
     #[test]
     fn word_forward_moves_between_words() {
-        let text = chars("hello world  again");
-        assert_eq!(word_forward(&text, 0), 6);
-        assert_eq!(word_forward(&text, 6), 13);
+        let doc = document("hello world  again");
+        assert_eq!(word_forward(&doc, 0), 6);
+        assert_eq!(word_forward(&doc, 6), 13);
         // From the last character of the last word we stay in bounds.
-        assert_eq!(word_forward(&text, text.len() - 1), text.len() - 1);
+        let last = doc.char_count() - 1;
+        assert_eq!(word_forward(&doc, last), last);
     }
 
     #[test]
     fn word_forward_crosses_punctuation_and_lines() {
-        let text = chars("foo(bar)\nbaz");
+        let doc = document("foo(bar)\nbaz");
         // f -> ( -> b -> ) -> b (punctuation is its own word; newline skipped).
-        assert_eq!(word_forward(&text, 0), 3);
-        assert_eq!(word_forward(&text, 3), 4);
-        assert_eq!(word_forward(&text, 4), 7);
-        assert_eq!(word_forward(&text, 7), 9);
+        assert_eq!(word_forward(&doc, 0), 3);
+        assert_eq!(word_forward(&doc, 3), 4);
+        assert_eq!(word_forward(&doc, 4), 7);
+        assert_eq!(word_forward(&doc, 7), 9);
     }
 
     #[test]
     fn word_backward_finds_word_starts() {
-        let text = chars("hello world again");
-        assert_eq!(word_backward(&text, 12), 6);
-        assert_eq!(word_backward(&text, 6), 0);
-        assert_eq!(word_backward(&text, 0), 0);
+        let doc = document("hello world again");
+        assert_eq!(word_backward(&doc, 12), 6);
+        assert_eq!(word_backward(&doc, 6), 0);
+        assert_eq!(word_backward(&doc, 0), 0);
     }
 
     #[test]
     fn word_end_stops_on_last_character() {
-        let text = chars("hello world");
-        assert_eq!(word_end(&text, 0), 4);
-        assert_eq!(word_end(&text, 4), 10);
-        assert_eq!(word_end(&text, 10), 10);
+        let doc = document("hello world");
+        assert_eq!(word_end(&doc, 0), 4);
+        assert_eq!(word_end(&doc, 4), 10);
+        assert_eq!(word_end(&doc, 10), 10);
     }
 
     #[test]
     fn empty_text_is_safe() {
-        let text = chars("");
-        assert_eq!(word_forward(&text, 0), 0);
-        assert_eq!(word_backward(&text, 0), 0);
-        assert_eq!(word_end(&text, 0), 0);
+        let doc = document("");
+        assert_eq!(word_forward(&doc, 0), 0);
+        assert_eq!(word_backward(&doc, 0), 0);
+        assert_eq!(word_end(&doc, 0), 0);
+    }
+
+    #[test]
+    fn word_motions_handle_multibyte_text() {
+        let doc = document("héllo wörld");
+        assert_eq!(word_forward(&doc, 0), 6);
+        assert_eq!(word_end(&doc, 0), 4);
+        assert_eq!(word_backward(&doc, 8), 6);
     }
 
     #[test]

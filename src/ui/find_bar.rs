@@ -19,9 +19,11 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
     app.refresh_find_matches();
     let total = app.find.matches.len();
 
-    egui::Panel::top("find_bar").show(ui, |ui| {
-        ui.add_space(2.0);
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().widgets.noninteractive.bg_fill)
+        .inner_margin(egui::Margin::symmetric(10, 4));
 
+    let response = egui::Panel::top("find_bar").frame(frame).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(if app.find.replace_open {
                 "Replace"
@@ -79,7 +81,7 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
         if app.find.replace_open {
             ui.horizontal(|ui| {
                 ui.label("With");
-                let response = ui.add(
+                ui.add(
                     egui::TextEdit::singleline(&mut app.find.replacement)
                         .id(replace_id())
                         .desired_width(220.0)
@@ -87,7 +89,6 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                         .frame(theme::text_edit_frame(ui, replace_id()))
                         .return_key(None),
                 );
-                let _ = response;
                 if ui.button("Replace").clicked() {
                     app.replace_current();
                 }
@@ -96,9 +97,13 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
                 }
             });
         }
-
-        ui.add_space(2.0);
     });
+
+    // Thin separator below the find bar.
+    let rect = response.response.rect;
+    let stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() - 0.5, stroke);
 
     let escape = app.dialog == crate::app::Dialog::None
         && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));

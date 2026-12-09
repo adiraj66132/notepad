@@ -82,14 +82,6 @@ impl FileKind {
         }
     }
 
-    /// Prose-like files get soft wrapping by default; code-like files do not.
-    pub fn default_wrap(self) -> bool {
-        matches!(
-            self,
-            Self::Plain | Self::Markdown | Self::Csv | Self::Log | Self::Other
-        )
-    }
-
     /// Extension suggested in the Save As dialog.
     pub fn default_extension(self) -> &'static str {
         match self {
@@ -140,8 +132,6 @@ mod tests {
 
     #[test]
     fn defaults_are_sensible() {
-        assert!(FileKind::Markdown.default_wrap());
-        assert!(!FileKind::Rust.default_wrap());
         assert_eq!(FileKind::Markdown.default_extension(), "md");
         assert_eq!(FileKind::Other.default_extension(), "txt");
     }

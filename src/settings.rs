@@ -87,7 +87,15 @@ impl Settings {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)
+        // Write next to the real file and rename, so a crash mid-write cannot
+        // leave a truncated settings file behind.
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn add_recent(&mut self, path: PathBuf) {

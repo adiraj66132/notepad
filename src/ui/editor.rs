@@ -134,7 +134,7 @@ fn paint_gutter(
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
 
-    painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
+    painter.rect_filled(rect, 0.0, visuals.faint_bg_color);
     painter.line_segment(
         [rect.right_top(), rect.right_bottom()],
         egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color),
@@ -143,7 +143,13 @@ fn paint_gutter(
     let color = visuals.weak_text_color();
     let x = rect.right() - 8.0;
 
-    for (index, row) in output.galley.rows.iter().enumerate() {
+    // Only paint the rows that overlap the gutter: a long document scrolled
+    // near the bottom should not walk every line above it on each frame.
+    let first_visible = output
+        .galley
+        .rows
+        .partition_point(|row| output.galley_pos.y + row.rect().bottom() < rect.top());
+    for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
         let row_rect = row.rect();
         let y = output.galley_pos.y + row_rect.top();
         if y > rect.bottom() {

@@ -41,6 +41,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "notepad",
         options,
-        Box::new(move |cc| Ok(Box::new(app::NotepadApp::new(cc, initial_path)))),
+        Box::new(move |cc| Ok(Box::new(app::NotepadApp::new(cc, settings, initial_path)))),
     )
 }

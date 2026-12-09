@@ -113,9 +113,11 @@ pub struct NotepadApp {
 }
 
 impl NotepadApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let settings = Settings::load();
-
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        initial_path: Option<PathBuf>,
+    ) -> Self {
         // We implement editor zoom ourselves, so turn off egui's whole-UI zoom keys.
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
@@ -478,7 +480,6 @@ impl NotepadApp {
         match file_io::load(&path) {
             Ok(loaded) => {
                 self.kind = FileKind::from_path(Some(&path));
-                self.wrap = self.kind.default_wrap();
                 self.doc
                     .set_loaded(path.clone(), loaded.text, loaded.encoding, loaded.eol);
                 self.settings.last_dir = path.parent().map(|p| p.to_path_buf());
@@ -620,11 +621,11 @@ impl NotepadApp {
         self.push_undo_point();
         self.doc
             .replace_ranges(std::slice::from_ref(&range), replacement);
-        self.on_text_changed();
+        self.note_edit();
         self.set_editor_cursor(cursor, None, true);
     }
 
-    pub fn vim_undo(&mut self) {
+    pub fn undo(&mut self) {
         let id = editor_id();
         let Some(mut state) = TextEditState::load(&self.ctx, id) else {
             return;
@@ -640,9 +641,9 @@ impl NotepadApp {
             return;
         };
         self.doc.text = text;
-        self.doc.refresh_metrics();
-        self.find.dirty = true;
-        self.lsp.mark_dirty(self.ctx.input(|i| i.time));
+        self.doc.text_edited();
+        self.doc.reconcile_dirty();
+        self.note_edit();
         state.cursor.set_char_range(Some(cursor_range));
         state.set_undoer(undoer);
         state.store(&self.ctx, id);
@@ -650,7 +651,7 @@ impl NotepadApp {
         self.ctx.request_repaint();
     }
 
-    pub fn vim_redo(&mut self) {
+    pub fn redo(&mut self) {
         let id = editor_id();
         let Some(mut state) = TextEditState::load(&self.ctx, id) else {
             return;
@@ -666,9 +667,9 @@ impl NotepadApp {
             return;
         };
         self.doc.text = text;
-        self.doc.refresh_metrics();
-        self.find.dirty = true;
-        self.lsp.mark_dirty(self.ctx.input(|i| i.time));
+        self.doc.text_edited();
+        self.doc.reconcile_dirty();
+        self.note_edit();
         state.cursor.set_char_range(Some(cursor_range));
         state.set_undoer(undoer);
         state.store(&self.ctx, id);
@@ -721,13 +722,13 @@ impl NotepadApp {
     }
 
     pub fn request_completion(&mut self) {
-        if !self.ctx.memory(|memory| memory.has_focus(editor_id())) {
-            return;
-        }
         let cursor = self.editor_cursor().min(self.doc.char_count());
-        let chars: Vec<char> = self.doc.text.chars().take(cursor).collect();
         let mut start = cursor;
-        while start > 0 && is_word_char(chars[start - 1]) {
+        let byte = self.doc.char_to_byte(cursor);
+        for c in self.doc.text[..byte].chars().rev() {
+            if !is_word_char(c) {
+                break;
+            }
             start -= 1;
         }
 
@@ -752,7 +753,7 @@ impl NotepadApp {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.label.to_lowercase().starts_with(&prefix))
+            .filter(|(_, item)| item.label_lower.starts_with(&prefix))
             .map(|(index, _)| index)
             .take(200)
             .collect()
@@ -771,7 +772,7 @@ impl NotepadApp {
         self.push_undo_point();
         self.doc
             .replace_ranges(std::slice::from_ref(&(start..cursor)), &insert);
-        self.on_text_changed();
+        self.note_edit();
         let end = start + insert.chars().count();
         self.set_editor_cursor(end, None, false);
         self.focus_editor = true;
@@ -871,6 +872,11 @@ impl NotepadApp {
         {
             self.lsp.hover = None;
         }
+        // While a popup is visible, don't ask the server again: repeated
+        // requests would make the popup flicker and keep the server busy.
+        if self.lsp.hover.is_some() {
+            return;
+        }
         if !self.lsp.hover_request_allowed(now) {
             return;
         }
@@ -910,7 +916,12 @@ impl NotepadApp {
     }
 
     pub fn on_text_changed(&mut self) {
-        self.doc.refresh_metrics();
+        self.doc.text_edited();
+        self.note_edit();
+    }
+
+    /// Update search/LSP bookkeeping after the text has already been reindexed.
+    fn note_edit(&mut self) {
         self.find.dirty = true;
         let now = self.ctx.input(|input| input.time);
         self.lsp.mark_dirty(now);
@@ -1035,13 +1046,18 @@ impl NotepadApp {
 
         let matched = self.find.matches[index].clone();
         let replacement = self.find.replacement.clone();
+        self.push_undo_point();
         self.doc
             .replace_ranges(std::slice::from_ref(&matched), &replacement);
+        self.note_edit();
         self.find.dirty = true;
         self.find.last_match = None;
 
         let end = matched.start + replacement.chars().count();
         self.select_range(end, end);
+
+        // Move on to the next occurrence, like Notepad's Replace button.
+        self.find_next(true);
     }
 
     pub fn replace_all(&mut self) {
@@ -1052,7 +1068,9 @@ impl NotepadApp {
             return;
         }
         let replacement = self.find.replacement.clone();
+        self.push_undo_point();
         let count = self.doc.replace_ranges(&matches, &replacement);
+        self.note_edit();
         self.find.dirty = true;
         self.find.last_match = None;
         self.ctx.request_repaint();
@@ -1128,6 +1146,30 @@ impl NotepadApp {
             .filter(|(_, until)| *until > now)
             .map(|(message, _)| message.as_str())
     }
+
+    /// Schedule a repaint for when a transient popup (toast, hover) should
+    /// disappear, so it doesn't linger until the next mouse/keyboard event.
+    fn schedule_repaints(&self) {
+        let now = self.ctx.input(|input| input.time);
+        let mut delay: Option<f64> = None;
+
+        if let Some((_, until)) = &self.toast
+            && *until > now
+        {
+            delay = Some(*until - now);
+        }
+        if let Some(hover) = &self.lsp.hover
+            && hover.expires > now
+        {
+            let wait = hover.expires - now;
+            delay = Some(delay.map_or(wait, |current| current.min(wait)));
+        }
+
+        if let Some(delay) = delay {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_secs_f64(delay.max(0.01)));
+        }
+    }
 }
 
 impl eframe::App for NotepadApp {
@@ -1151,8 +1193,7 @@ impl eframe::App for NotepadApp {
         ui::hover::show(self, ui);
         ui::dialogs::show(self, ui);
         self.update_lsp_hover();
-
-        let _ = &ui;
+        self.schedule_repaints();
     }
 }
 
@@ -1169,42 +1210,52 @@ fn fold_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
+/// Lowercase every character one-to-one, keeping character indices aligned
+/// with the original text.
+fn fold_string(text: &str) -> String {
+    text.chars().map(fold_char).collect()
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// Finds all (non-overlapping) matches of `query` in `text`, returning character ranges.
+///
+/// The substring search runs over UTF-8 bytes (`str::match_indices`), and only
+/// maps the hits back to character indices. This avoids collecting the whole
+/// document into a `Vec<char>` on every search keystroke.
 fn find_all(text: &str, query: &str, case_sensitive: bool, limit: usize) -> Vec<Range<usize>> {
     let mut matches = Vec::new();
-    if query.is_empty() {
+    if query.is_empty() || limit == 0 {
         return matches;
     }
 
-    let hay: Vec<char> = if case_sensitive {
-        text.chars().collect()
+    let folded_hay;
+    let hay = if case_sensitive {
+        text
     } else {
-        text.chars().map(fold_char).collect()
+        folded_hay = fold_string(text);
+        &folded_hay
     };
-    let needle: Vec<char> = if case_sensitive {
-        query.chars().collect()
+    let folded_needle;
+    let needle = if case_sensitive {
+        query
     } else {
-        query.chars().map(fold_char).collect()
+        folded_needle = fold_string(query);
+        &folded_needle
     };
 
-    if needle.len() > hay.len() {
-        return matches;
-    }
-
-    let mut index = 0;
-    while index + needle.len() <= hay.len() {
-        if hay[index..index + needle.len()] == needle[..] {
-            matches.push(index..index + needle.len());
-            if matches.len() >= limit {
-                break;
-            }
-            index += needle.len();
-        } else {
-            index += 1;
+    let mut char_cursor = 0usize;
+    let mut byte_cursor = 0usize;
+    for (byte_index, matched) in hay.match_indices(needle) {
+        char_cursor += hay[byte_cursor..byte_index].chars().count();
+        let matched_chars = matched.chars().count();
+        matches.push(char_cursor..char_cursor + matched_chars);
+        char_cursor += matched_chars;
+        byte_cursor = byte_index + matched.len();
+        if matches.len() >= limit {
+            break;
         }
     }
     matches
@@ -1235,5 +1286,14 @@ mod tests {
     #[test]
     fn empty_query_finds_nothing() {
         assert!(find_all("abc", "", false, 100).is_empty());
+    }
+
+    #[test]
+    fn finds_unicode_case_insensitively_without_shifting_indices() {
+        let hits = find_all("Äpfel äPFEL", "äpfel", false, 100);
+        assert_eq!(hits, vec![0..5, 6..11]);
+        // A byte-based search must still report character ranges.
+        let hits = find_all("ééé", "é", true, 100);
+        assert_eq!(hits, vec![0..1, 1..2, 2..3]);
     }
 }

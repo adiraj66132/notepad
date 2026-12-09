@@ -32,6 +32,8 @@ pub struct Diagnostic {
 #[derive(Clone, Debug)]
 pub struct CompletionItem {
     pub label: String,
+    /// Pre-lowercased label for fast, allocation-free prefix filtering.
+    pub label_lower: String,
     pub detail: String,
     pub insert: String,
 }
@@ -92,6 +94,42 @@ pub fn server_for_path(path: &Path) -> Option<ServerSpec> {
     })
 }
 
+/// Pick the folder a language server should treat as its workspace root.
+///
+/// Starting the server in the file's own folder (the old behaviour) means
+/// rust-analyzer, for example, never sees the surrounding `Cargo.toml` and
+/// reports spurious errors. Walk up until a language marker (or the repository
+/// root) is found instead.
+fn workspace_root(file: &Path, language_id: &str) -> PathBuf {
+    let markers: &[&str] = match language_id {
+        "rust" => &["Cargo.toml"],
+        "python" => &[
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+        ],
+        "typescript" | "javascript" => &["package.json", "tsconfig.json", "jsconfig.json"],
+        "c" | "cpp" => &["compile_commands.json", "CMakeLists.txt", "Makefile"],
+        "go" => &["go.mod"],
+        _ => &[],
+    };
+    let Some(parent) = file.parent() else {
+        return PathBuf::from(".");
+    };
+
+    for directory in parent.ancestors().take(12) {
+        if markers
+            .iter()
+            .any(|marker| directory.join(marker).is_file())
+            || directory.join(".git").exists()
+        {
+            return directory.to_path_buf();
+        }
+    }
+    parent.to_path_buf()
+}
+
 // ----------------------------------------------------------------------
 // UI-facing state
 
@@ -123,16 +161,20 @@ impl LspState {
 
     /// Start or stop the server for `path`, exchange messages and pick up results.
     pub fn sync(&mut self, ctx: &egui::Context, path: Option<&Path>, text: &str, now: f64) {
-        let desired = path.map(Path::to_path_buf);
-        if desired != self.path {
+        let changed = match (path, self.path.as_deref()) {
+            (Some(a), Some(b)) => a != b,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
             self.client = None;
-            self.path = desired;
+            self.path = path.map(Path::to_path_buf);
             self.error = None;
             self.hover = None;
             self.completion = None;
             self.dirty_at = None;
 
-            match &self.path {
+            match path {
                 Some(path) => match server_for_path(path) {
                     Some(spec) => match LspClient::start(path, spec, text, ctx) {
                         Ok(client) => {
@@ -170,6 +212,14 @@ impl LspState {
         {
             client.sync_text(text);
             self.dirty_at = None;
+        }
+
+        // Text changes are debounced. Make sure a frame still happens when the
+        // debounce expires, otherwise diagnostics would wait for the next
+        // keystroke once the user stops typing.
+        if let Some(dirty_at) = self.dirty_at {
+            let wait = (dirty_at + 0.18 - now).max(0.01);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
 
         if let Some(text) = client.take_hover() {
@@ -281,10 +331,7 @@ impl LspClient {
         ctx: &egui::Context,
     ) -> Result<Self, String> {
         let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let root = absolute
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let root = workspace_root(&absolute, spec.language_id);
         let root_uri = path_to_uri(&root);
         let root_name = root
             .file_name()
@@ -753,6 +800,7 @@ fn parse_completions(result: &Value) -> Vec<CompletionItem> {
                 insert
             };
             Some(CompletionItem {
+                label_lower: label.to_lowercase(),
                 label,
                 detail,
                 insert,
@@ -908,7 +956,27 @@ mod tests {
         let items = parse_completions(&value);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].label, "push");
+        assert_eq!(items[0].label_lower, "push");
         assert_eq!(items[1].insert, "pop");
+    }
+
+    #[test]
+    fn finds_workspace_root_markers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("notepad-lsp-test-{nanos}"));
+        let nested = base.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "").unwrap();
+
+        let file = nested.join("main.rs");
+        assert_eq!(workspace_root(&file, "rust"), base);
+        // Without a marker for this language we fall back to the file's folder.
+        assert_eq!(workspace_root(&file, "python"), nested);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// Small harness that reuses the parsing code without spawning a process.

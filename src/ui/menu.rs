@@ -4,7 +4,11 @@ use crate::app::{Action, Dialog, NotepadApp};
 use crate::settings::ThemeMode;
 
 pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
-    egui::Panel::top("menu_bar").show(ui, |ui| {
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().panel_fill)
+        .inner_margin(egui::Margin::symmetric(8, 2));
+
+    let response = egui::Panel::top("menu_bar").frame(frame).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if item(ui, "New", "Ctrl+N") {
@@ -33,6 +37,15 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
             });
 
             ui.menu_button("Edit", |ui| {
+                if item(ui, "Undo", "Ctrl+Z") {
+                    ui.close();
+                    app.undo();
+                }
+                if item(ui, "Redo", "Ctrl+Y") {
+                    ui.close();
+                    app.redo();
+                }
+                ui.separator();
                 if item(ui, "Find...", "Ctrl+F") {
                     ui.close();
                     app.open_find(false);
@@ -99,6 +112,12 @@ pub fn show(app: &mut NotepadApp, ui: &mut egui::Ui) {
             });
         });
     });
+
+    // Thin separator below the menu, so the editing surface reads as its own area.
+    let rect = response.response.rect;
+    let stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() - 0.5, stroke);
 }
 
 fn item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> bool {
